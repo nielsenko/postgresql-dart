@@ -10,6 +10,7 @@ import 'package:stream_channel/stream_channel.dart';
 
 import 'src/connection/connection.dart';
 import 'src/connection/replication.dart';
+import 'src/connection/tls_connector.dart';
 import 'src/protocol/protocol.dart';
 import 'src/query/query_description.dart';
 import 'src/types/type_registry.dart';
@@ -18,6 +19,8 @@ import 'src/types/types.dart';
 export 'src/connection/connection_info.dart' show ConnectionInfo;
 export 'src/connection/database_info.dart' show DatabaseInfo;
 export 'src/connection/replication.dart';
+export 'src/connection/tls_connector.dart'
+    show TlsConnector, TlsConnectorContext;
 export 'src/exceptions.dart'
     show
         BadCertificateException,
@@ -579,6 +582,9 @@ class ConnectionSettings extends SessionSettings {
   /// [ConnectionSettings.sslMode] should be set to [SslMode.verifyFull], as
   /// this package will allow other certificates or insecure connections
   /// otherwise.
+  ///
+  /// Can't be set together with [tlsConnector]. Setting either one for a
+  /// [Pool] call drops the pool's [securityContext] and [tlsConnector].
   final SecurityContext? securityContext;
 
   /// An optional [StreamChannelTransformer] sitting behind the postgres client
@@ -621,6 +627,29 @@ class ConnectionSettings extends SessionSettings {
   /// It has no effect on Unix-domain socket connections.
   final KeepAliveSettings? keepAlive;
 
+  /// A function that opens TLS connections in place of this package's
+  /// SSLRequest and [SecureSocket] upgrade, for example to run TLS natively.
+  ///
+  /// Not used with [SslMode.disable] or for a Unix socket. See
+  /// [TlsConnectorContext] for what it has to do.
+  ///
+  /// Can't be set together with [securityContext]. Setting either one for a
+  /// [Pool] call drops the pool's [securityContext] and [tlsConnector].
+  ///
+  /// A pool reuses a connection only for the same connector, compared with
+  /// `==`. Pass the same function each time, and cache a connector that
+  /// depends on the request, such as one per tenant:
+  ///
+  /// ```dart
+  /// final connectors = <String, TlsConnector>{};
+  ///
+  /// TlsConnector connectorFor(Tenant tenant) => connectors.putIfAbsent(
+  ///   tenant.id,
+  ///   () => (context) => connectAs(tenant, context),
+  /// );
+  /// ```
+  final TlsConnector? tlsConnector;
+
   const ConnectionSettings({
     this.applicationName,
     this.timeZone,
@@ -632,6 +661,7 @@ class ConnectionSettings extends SessionSettings {
     this.securityContext,
     this.onOpen,
     this.keepAlive,
+    this.tlsConnector,
     super.connectTimeout,
     super.queryTimeout,
     super.queryMode,
