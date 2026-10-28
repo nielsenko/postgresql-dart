@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add `ConnectionSettings.pipelineDepth`. Above 1, statements started without awaiting the previous one, for example through `Future.wait`, are sent before the first is answered, saving a round trip each.
+
 ## 3.7.0
 
 **Behavior changes:**

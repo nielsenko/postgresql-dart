@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -50,8 +51,11 @@ class _LockScope {
 const _debugLog = false;
 
 abstract class _PgSessionBase implements Session {
-  /// The lock to guard operations that must run sequentially, like sending
-  /// RPC messages to the postgres server and waiting for them to complete.
+  /// The lock that sends this session's operations in the order they were
+  /// started.
+  ///
+  /// It is held while an operation is sent, and until it is answered only for
+  /// an operation nothing may follow (see [_exchange]).
   ///
   /// Each session base has its own operation lock, but child sessions hold the
   /// parent lock while they are active. For instance, when starting a
@@ -84,21 +88,64 @@ abstract class _PgSessionBase implements Session {
     }
   }
 
-  /// Runs [callback], guarded by [_operationLock] and cleans up the pending
-  /// resource afterwards.
-  Future<T> _withResource<T>(FutureOr<T> Function() callback) {
+  /// Sends [operation] with the message from [build], then returns what
+  /// [wait] returns once it has been answered.
+  ///
+  /// The lock is released once the message is sent, so the next operation can
+  /// go out before this one is answered. [exclusive] keeps it until [wait]
+  /// returns, as the COMMIT that ends a transaction needs.
+  Future<T> _exchange<T>(
+    _PendingOperation operation,
+    FutureOr<ClientMessage> Function() build,
+    Future<T> Function() wait, {
+    bool exclusive = false,
+  }) async {
     _checkActive();
-    return _operationLock.withResource(() {
-      _checkActive();
-      assert(
-        _connection._pending == null,
-        'Previous operation ${_connection._pending} did not clean up.',
-      );
+    Future<T> waitAndRelease(pool.PoolResource place) async {
+      try {
+        return await wait();
+      } finally {
+        place.release();
+      }
+    }
 
-      return Future(callback).whenComplete(() {
-        _connection._pending = null;
-      });
-    });
+    if (exclusive) {
+      return _operationLock.withResource(
+        () async => waitAndRelease(await _sendOperation(operation, build)),
+      );
+    }
+    final place = await _operationLock.withResource(
+      () => _sendOperation(operation, build),
+    );
+    return waitAndRelease(place);
+  }
+
+  /// Sends [operation] once the connection has room for it in flight, and
+  /// returns that place.
+  Future<pool.PoolResource> _sendOperation(
+    _PendingOperation operation,
+    FutureOr<ClientMessage> Function() build,
+  ) async {
+    _checkActive();
+    final place = await _connection._inFlightLimit.request();
+    try {
+      final message = await build();
+      // A CancelRequest cancels whatever runs when it lands, so nothing goes
+      // out while one is on its way (#471). A closing connection doesn't wait.
+      while (_connection._cancellation != null && !_connection._isClosing) {
+        await _connection._cancellation;
+      }
+      _checkActive();
+      // Asked last, so that an operation counts as queued until it is sent.
+      if (operation.handleSending()) {
+        _connection._send(message);
+        _connection._inFlight.add(operation);
+      }
+      return place;
+    } catch (_) {
+      place.release();
+      rethrow;
+    }
   }
 
   /// Sends a message to the server and waits for a response [T], gracefully
@@ -109,19 +156,18 @@ abstract class _PgSessionBase implements Session {
   }) {
     final trace = stackTrace ?? StackTrace.current;
 
-    return _withResource(() {
-      _connection._send(AggregatedClientMessage([send, const SyncMessage()]));
-
-      final wait = _connection._pending = _WaitForMessage<T>(this, trace);
-
-      return wait.doneWithOperation.future.then((value) {
+    final wait = _WaitForMessage<T>(this, trace);
+    return _exchange(
+      wait,
+      () => AggregatedClientMessage([send, const SyncMessage()]),
+      () => wait.doneWithOperation.future.then((value) {
         final effectiveResult =
             wait.result ??
             async.Result.error(StateError('Operation did not complete'), trace);
 
         return effectiveResult.asFuture;
-      });
-    });
+      }),
+    );
   }
 
   @override
@@ -253,7 +299,7 @@ class PgConnectionImplementation extends _PgSessionBase implements Connection {
     StreamTransformer<Uint8List, Uint8List>? incomingBytesTransformer,
   }) async {
     // Captured here, synchronously, because `_startup()` runs its body in a
-    // deferred callback (see `_withResource`) - by the time it can fail, the
+    // deferred callback (see `_exchange`) - by the time it can fail, the
     // call stack no longer contains this method's caller, so any stack trace
     // captured from within `_startup()` would only show internal frames.
     final callerTrace = Trace.current();
@@ -523,7 +569,34 @@ class PgConnectionImplementation extends _PgSessionBase implements Connection {
   bool _isClosing = false;
   bool _socketIsBroken = false;
 
-  _PendingOperation? _pending;
+  /// The operations sent and not yet answered, in the order the server
+  /// answers them.
+  final _inFlight = ListQueue<_PendingOperation>();
+
+  /// The operation the server is answering now.
+  _PendingOperation? get _pending => _inFlight.firstOrNull;
+
+  late final _inFlightLimit = pool.Pool(_settings.maxInFlight);
+
+  /// The latest CancelRequest on its way to the server, if any.
+  Future<void>? _cancellation;
+
+  Completer<void>? _idle;
+
+  Future<void> _whenIdle() =>
+      _inFlight.isEmpty ? Future.value() : (_idle ??= Completer<void>()).future;
+
+  void _retire(_PendingOperation operation) {
+    final wasPending = identical(_pending, operation);
+    _inFlight.remove(operation);
+    if (_inFlight.isEmpty) {
+      _idle?.complete();
+      _idle = null;
+    } else if (wasPending) {
+      _pending!.handlePending();
+    }
+  }
+
   // Errors happening while a transaction is active will roll back the
   // transaction and should be reporte to the user.
   _TransactionSession? _activeTransaction;
@@ -655,24 +728,18 @@ class PgConnectionImplementation extends _PgSessionBase implements Connection {
   }
 
   Future<void> _startup() {
-    return _withResource(() {
-      final result = _pending = _AuthenticationProcedure(
-        this,
-        _channelIsSecure,
-      );
-
-      _send(
-        StartupMessage(
-          database: _endpoint.database,
-          timeZone: _settings.timeZone,
-          username: _endpoint.username,
-          replication: _settings.replicationMode,
-          applicationName: _settings.applicationName,
-        ),
-      );
-
-      return result._done.future.timeout(_settings.connectTimeout);
-    });
+    final result = _AuthenticationProcedure(this, _channelIsSecure);
+    return _exchange(
+      result,
+      () => StartupMessage(
+        database: _endpoint.database,
+        timeZone: _settings.timeZone,
+        username: _endpoint.username,
+        replication: _settings.replicationMode,
+        applicationName: _settings.applicationName,
+      ),
+      () => result._done.future.timeout(_settings.connectTimeout),
+    );
   }
 
   Future<void> _socketClosed() async {
@@ -723,7 +790,7 @@ class PgConnectionImplementation extends _PgSessionBase implements Connection {
 
           _pending!.handleError(exception);
         }
-      } else if (_pending != null) {
+      } else if (_pending case final operation?) {
         // If PostgreSQL reports the transaction is healthy (e.g. after a
         // successful ROLLBACK TO SAVEPOINT), clear any stale exception so that
         // mayCommit can return true and the outer runTx can COMMIT.
@@ -732,12 +799,18 @@ class PgConnectionImplementation extends _PgSessionBase implements Connection {
           _activeTransaction?._transactionException = null;
         }
         try {
-          await _pending!.handleMessage(message);
+          await operation.handleMessage(message);
         } on Object catch (e) {
           // handleMessage isn't otherwise observed - this runs as a stream's
           // data handler - so a throw here would escape as an unhandled
           // exception instead of a catchable connection failure.
           _closeAfterError(e is PgException ? e : PgException('$e'));
+        }
+        // ReadyForQuery ends an operation's answer. So does the
+        // CopyBothResponse that starts replication.
+        if (message is ReadyForQueryMessage ||
+            message is CopyBothResponseMessage) {
+          _retire(operation);
         }
       }
     } finally {
@@ -767,6 +840,10 @@ class PgConnectionImplementation extends _PgSessionBase implements Connection {
     return _operationLock.withResource(() async {
       // The connection may have been closed while this call was queued.
       _checkActive();
+      // The lock only says that the earlier statements were sent. Their
+      // answers decide whether the connection is idle.
+      await _whenIdle();
+      _checkActive();
       _checkIdle('run');
       final session = _RegularSession(
         this,
@@ -786,7 +863,11 @@ class PgConnectionImplementation extends _PgSessionBase implements Connection {
         session._closeSession();
         scope.active = false;
       }
-      // A closing connection has no transaction to report.
+      // As above, the answers to what [fn] sent decide whether it left a
+      // transaction open. A closing connection has no transaction to report.
+      if (!_isClosing) {
+        await _whenIdle();
+      }
       if (!_isClosing && isNotIdle) {
         throw PgException(
           'The `run` callback left a transaction open on the connection; '
@@ -864,6 +945,10 @@ class PgConnectionImplementation extends _PgSessionBase implements Connection {
     // returning the operation lock in the end.
     return _operationLock.withResource(() async {
       // The connection may have been closed while this call was queued.
+      _checkActive();
+      // The lock only says that the earlier statements were sent. Their
+      // answers decide whether the connection is idle.
+      await _whenIdle();
       _checkActive();
       _checkIdle('runTx');
       // The transaction has its own _operationLock, which means that it (and
@@ -957,38 +1042,60 @@ class PgConnectionImplementation extends _PgSessionBase implements Connection {
     await _close(force, ex);
   }
 
+  /// The close in progress, once one has started.
+  Future<void>? _closed;
+
+  /// A completer that completes when a close stops waiting for answers.
+  final _interrupted = Completer<void>();
+
   Future<void> _close(
     bool interruptRunning,
     PgException? cause, {
     bool socketIsBroken = false,
-  }) async {
+  }) {
     _socketIsBroken = _socketIsBroken || socketIsBroken;
-    if (!_isClosing) {
-      _isClosing = true;
-      try {
-        if (interruptRunning) {
-          // Own try/catch: a bug here must not skip the socket/session
-          // cleanup below.
-          try {
-            _pending?.handleConnectionClosed(cause);
-          } catch (err) {
-            // silenced, see above
-          }
-        } else {
-          // Wait for the previous operation to complete by using the lock
-          await _operationLock.withResource(() {
-            if (!_socketIsBroken) {
+    _isClosing = true;
+    // Also when a graceful close already waits for these: nothing will
+    // answer them now.
+    if (interruptRunning) {
+      for (final operation in [..._inFlight]) {
+        // Own try/catch: a bug here must not skip the socket/session cleanup.
+        try {
+          operation.handleConnectionClosed(cause);
+        } catch (err) {
+          // silenced, see above
+        }
+        _retire(operation);
+      }
+      if (!_interrupted.isCompleted) {
+        _interrupted.complete();
+      }
+    }
+    return _closed ??= _shutDown();
+  }
+
+  Future<void> _shutDown() async {
+    try {
+      if (!_interrupted.isCompleted) {
+        // Wait for what was sent to be answered, unless a forced close cuts
+        // in. A `run` or `runTx` callback can hold the lock for as long as it
+        // runs.
+        await Future.any([
+          _interrupted.future,
+          _operationLock.withResource(() async {
+            await _whenIdle();
+            if (!_interrupted.isCompleted && !_socketIsBroken) {
               _channel.sink.add(const TerminateMessage());
             }
-          });
-        }
-
-        await Future.wait([_channel.sink.close(), _serverMessages.cancel()]);
-        _closeSession();
-      } catch (err) {
-        // error in _close(), silencing since the connection is no longer
-        // usable anyway
+          }),
+        ]);
       }
+
+      await Future.wait([_channel.sink.close(), _serverMessages.cancel()]);
+      _closeSession();
+    } catch (err) {
+      // An error while shutting down is silenced, since the connection is no
+      // longer usable anyway.
     }
   }
 
@@ -1148,7 +1255,7 @@ class _PgResultStreamSubscription
   final _schema = Completer<ResultSchema>();
   final _done = Completer<void>();
 
-  /// Whether the statement has acquired the operation lock (stopped queueing).
+  /// Whether the statement has been sent (stopped queueing).
   var _started = false;
 
   /// Set when the timeout expired while the statement was still queued: it is
@@ -1157,10 +1264,14 @@ class _PgResultStreamSubscription
   final _queueTimeout = Completer<Never>();
   ResultSchema? _resultSchema;
 
-  /// A timeout's CancelRequest timer and the cancel it started; the operation
-  /// lock is held until the cancel drains (see [_drainCancellation]).
-  Timer? _cancelTimer;
-  Future<void>? _pendingCancellation;
+  /// Whether the timeout expired behind an earlier statement in flight.
+  ///
+  /// The caller is then failed the same way, and [handlePending] cancels the
+  /// statement.
+  var _overdue = false;
+
+  /// The timer that closes the connection if that cancel gets no answer.
+  Timer? _cancelDeadline;
 
   /// Errors for this statement, reported once the statement has ended and
   /// released the connection (see [_finish]).
@@ -1185,8 +1296,6 @@ class _PgResultStreamSubscription
            callerTrace ??
            statement.statement._effectiveSession._settings.captureTrace() {
     _scheduleStatement(() async {
-      connection._pending = this;
-
       final context = connection.codecContext;
       final params = statement.parameters;
       // Encoding is synchronous for all built-in types, so most binds never
@@ -1213,28 +1322,23 @@ class _PgResultStreamSubscription
         }
       }
 
-      connection._send(
-        AggregatedClientMessage([
-          // A statement that has not been parsed yet parses here, so that
-          // the parse and the bind travel in the same exchange.
-          ?statement.statement._parse,
-          BindMessage(
-            encodedValues,
-            portalName: _portalName,
-            statementName: statement.statement._name,
-          ),
-          DescribeMessage.portal(portalName: _portalName),
-          ExecuteMessage(_portalName),
-          // Execute has no row limit, so close its exhausted portal in this
-          // exchange. This releases portal resources even inside a transaction
-          // (see #390), without committing it or releasing its row locks.
-          CloseMessage.portal(_portalName),
-          SyncMessage(),
-        ]),
-      );
-
-      await _done.future;
-      await _drainCancellation();
+      return AggregatedClientMessage([
+        // A statement that has not been parsed yet parses here, so that
+        // the parse and the bind travel in the same exchange.
+        ?statement.statement._parse,
+        BindMessage(
+          encodedValues,
+          portalName: _portalName,
+          statementName: statement.statement._name,
+        ),
+        DescribeMessage.portal(portalName: _portalName),
+        ExecuteMessage(_portalName),
+        // Execute has no row limit, so close its exhausted portal in this
+        // exchange. This releases portal resources even inside a transaction
+        // (see #390), without committing it or releasing its row locks.
+        CloseMessage.portal(_portalName),
+        SyncMessage(),
+      ]);
     });
   }
 
@@ -1246,42 +1350,32 @@ class _PgResultStreamSubscription
     this.ignoreRows, {
     Trace? callerTrace,
     void Function()? cleanup,
+    bool exclusive = false,
   }) : _parentTrace = null,
        _callerTrace = callerTrace ?? session._settings.captureTrace() {
-    _scheduleStatement(() async {
-      connection._pending = this;
-
-      connection._send(QueryMessage(sql));
-      await _done.future;
-      await _drainCancellation();
-      cleanup?.call();
-    });
+    _scheduleStatement(
+      () => QueryMessage(sql),
+      cleanup: cleanup,
+      exclusive: exclusive,
+    );
   }
 
-  /// Holds the operation lock until this statement's CancelRequest has drained,
-  /// so a late cancel can't hit the next statement reusing this backend (#471).
-  /// A forced close skips the wait so a stuck side-channel can't block teardown.
-  Future<void> _drainCancellation() async {
-    _cancelTimer?.cancel();
-    if (!connection._isClosing) {
-      await _pendingCancellation;
-    }
-  }
-
-  void _scheduleStatement(Future<void> Function() sendAndWait) async {
+  /// Sends the message from [build] and waits for the answer, then runs
+  /// [cleanup].
+  ///
+  /// See [_PgSessionBase._exchange] for [exclusive].
+  void _scheduleStatement(
+    FutureOr<ClientMessage> Function() build, {
+    void Function()? cleanup,
+    bool exclusive = false,
+  }) async {
     try {
-      await session._withResource(() {
-        if (_queueTimedOut) {
-          // The caller has already been failed by [_queueTimeout]: just end
-          // the statement without sending it.
-          _completeQuery();
-          return null;
-        }
-        _started = true;
-        return sendAndWait();
-      });
+      await session._exchange(this, build, () async {
+        await _done.future;
+        cleanup?.call();
+      }, exclusive: exclusive);
     } catch (e, s) {
-      // _withResource can fail if the connection or the session is already
+      // _exchange can fail if the connection or the session is already
       // closed. This error should be reported to the user!
       if (!_done.isCompleted) {
         _errors.add((e, s));
@@ -1292,15 +1386,12 @@ class _PgResultStreamSubscription
   }
 
   /// Reports the outcome to the listener once [_scheduleStatement]'s
-  /// [_withResource] has returned: the statement has ended, and the
-  /// connection no longer has it pending.
+  /// [_exchange] has returned: the statement has ended and given up its place
+  /// in flight.
   ///
   /// The server sends a failed statement's [ErrorResponseMessage] before the
-  /// [ReadyForQueryMessage] that ends it. A listener told of the error at the
-  /// first message could start a statement on another session (each session
-  /// has its own lock) while this one is still pending: that statement would
-  /// trip the `_pending` assertion in [_withResource], or, with asserts
-  /// disabled, take this statement's [ReadyForQueryMessage] as its own end.
+  /// [ReadyForQueryMessage] that ends it. Reporting at the end means a
+  /// listener that reacts with another statement finds this one answered.
   Future<void> _finish() async {
     for (final (error, stackTrace) in _errors) {
       _controller.addError(error, stackTrace);
@@ -1329,6 +1420,7 @@ class _PgResultStreamSubscription
     if (!_schema.isCompleted) {
       _schema.complete(ResultSchema(const []));
     }
+    _cancelDeadline?.cancel();
     // The listener hears of it in [_finish], once the connection is free.
     _done.complete();
   }
@@ -1340,10 +1432,65 @@ class _PgResultStreamSubscription
   ]);
 
   @override
-  void handleConnectionClosed(PgException? dueToException) {
-    if (dueToException != null) {
-      _errors.add((dueToException, _trace()));
+  bool handleSending() {
+    if (_queueTimedOut) {
+      // The caller has already been failed by [_queueTimeout]: just end
+      // the statement without sending it.
+      _completeQuery();
+      return false;
     }
+    _started = true;
+    return true;
+  }
+
+  @override
+  void handlePending() {
+    if (!_overdue || _done.isCompleted || connection._isClosing) {
+      return;
+    }
+    _cancelOnServer();
+    // The caller no longer waits, so only this notices an unanswered cancel.
+    _cancelDeadline = Timer(connection._settings.connectTimeout, () {
+      connection._closeAfterError(
+        PgException('Query timed out and could not be canceled.'),
+      );
+    });
+  }
+
+  /// Sends a CancelRequest for this statement, which the server is answering.
+  ///
+  /// Best effort. If the statement finishes just as the cancel lands, the
+  /// cancel hits the statement sent after it.
+  void _cancelOnServer() {
+    final cancellation = connection.cancelPendingStatement().catchError((_) {
+      // Cancel failed: the backend may still be running us, so the
+      // connection is in an unknown state - close rather than reuse.
+      connection._closeAfterError(
+        PgException('Query cancellation failed; connection closed.'),
+      );
+    });
+    // [_PgSessionBase._sendOperation] waits for this. An earlier cancel that
+    // ends after this one started leaves it in place.
+    late final Future<void> tracked;
+    tracked = cancellation.whenComplete(() {
+      if (identical(connection._cancellation, tracked)) {
+        connection._cancellation = null;
+      }
+    });
+    connection._cancellation = tracked;
+  }
+
+  @override
+  void handleConnectionClosed(PgException? dueToException) {
+    // It ended before the connection closed, and its outcome stands.
+    if (_done.isCompleted) {
+      return;
+    }
+    _errors.add((
+      dueToException ??
+          PgException('Connection closed before the statement was answered.'),
+      _trace(),
+    ));
     _completeQuery();
   }
 
@@ -1463,7 +1610,7 @@ class _PgResultStreamSubscription
     required Duration? timeout,
   }) async {
     var future = asFuture();
-    _cancelTimer = timeout == null
+    final timer = timeout == null
         ? null
         : Timer(timeout, () {
             if (!_started) {
@@ -1479,24 +1626,23 @@ class _PgResultStreamSubscription
               );
               return;
             }
-            // Best effort: the cancel may not reach the server or may fail; the
-            // hard timeout below still guarantees this call won't hang forever.
-            // Only cancel if we're still the pending statement; keep the future
-            // so the lock is held until it drains (see [_drainCancellation]).
-            if (!identical(connection._pending, this) || _done.isCompleted) {
+            if (_done.isCompleted) {
               return;
             }
-            _pendingCancellation = connection
-                .cancelPendingStatement()
-                .catchError((_) {
-                  // Cancel failed: the backend may still be running us, so the
-                  // connection is in an unknown state - close rather than reuse.
-                  connection._closeAfterError(
-                    PgException(
-                      'Query cancellation failed; connection closed.',
-                    ),
-                  );
-                });
+            if (identical(connection._pending, this)) {
+              // The hard timeout below still bounds this call.
+              _cancelOnServer();
+              return;
+            }
+            // Sent, but behind an earlier statement that isn't ours to
+            // cancel. Fail now, and cancel once the server gets to us.
+            _overdue = true;
+            _queueTimeout.completeError(
+              PgException(
+                'Query timed out before the server got to it. It is canceled '
+                'once the server does.',
+              ),
+            );
           });
     try {
       if (timeout != null) {
@@ -1520,7 +1666,7 @@ class _PgResultStreamSubscription
         // protocol is now out of sync (no ReadyForQueryMessage was received
         // for the outstanding query). Force the connection closed in that
         // case - this also completes `_done` for the still-pending
-        // operation, releasing the operation lock so that callers cleaning
+        // operation, releasing its place in flight so that callers cleaning
         // up (e.g. Pool or `runTx`) don't deadlock waiting for it.
         if (e is! PgException) {
           connection._closeAfterError(
@@ -1535,7 +1681,7 @@ class _PgResultStreamSubscription
         schema: await schema,
       );
     } finally {
-      _cancelTimer?.cancel();
+      timer?.cancel();
     }
   }
 
@@ -1617,6 +1763,7 @@ class _TransactionSession extends _PgSessionBase implements TxSession {
         _closeSession();
         _connection._activeTransaction = null;
       },
+      exclusive: true,
     );
     Object? error;
     StackTrace? stackTrace;
@@ -1664,6 +1811,15 @@ abstract class _PendingOperation {
   PgConnectionImplementation get connection => session._connection;
 
   _PendingOperation(this.session);
+
+  /// Called right before the operation is sent.
+  ///
+  /// Returns false if it ended while queued. It is then not sent, and its
+  /// wait has to return.
+  bool handleSending() => true;
+
+  /// Called when the server gets to this operation.
+  void handlePending() {}
 
   /// Handle the connection being closed, either because it has been closed
   /// explicitly or because a fatal exception is interrupting the connection.
@@ -1716,7 +1872,7 @@ class _WaitForMessage<T extends ServerMessage> extends _PendingOperation {
       // Don't complete, we're still waiting for a ready for query message.
     } else if (message is ReadyForQueryMessage) {
       // This is the message we've been waiting for, the server is signalling
-      // that it's ready for another message - so we can release the lock.
+      // that it's ready for another message - so the operation is answered.
       if (!doneWithOperation.isCompleted) {
         doneWithOperation.complete();
       }
