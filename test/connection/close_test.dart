@@ -189,6 +189,47 @@ void main() {
         await expectLater(() => rs, throwsA(isA<PgException>()));
       });
     });
+
+    withPostgresServer('after a graceful close', (server) {
+      test(
+        'a forced close ends a graceful close that waits for a runTx',
+        () async {
+          final conn = await openConnection(server);
+          final started = Completer<void>();
+          final finish = Completer<void>();
+          final rs = conn.runTx((_) {
+            started.complete();
+            return finish.future;
+          })..ignore();
+          await started.future;
+          final graceful = conn.close();
+
+          await expectConn1ClosesForcefully(conn);
+          await graceful.timeout(Duration(seconds: 1));
+
+          finish.complete();
+          await expectLater(() => rs, throwsA(isA<PgException>()));
+        },
+      );
+
+      test('a forced close inside a runTx ends a graceful close that waits '
+          'for it', () async {
+        final conn = await openConnection(server);
+        final started = Completer<void>();
+        final closing = Completer<void>();
+        final rs = conn.runTx((_) async {
+          started.complete();
+          await closing.future;
+          await conn.close(force: true);
+        })..ignore();
+        await started.future;
+        final graceful = conn.close();
+        closing.complete();
+
+        await graceful.timeout(Duration(seconds: 1));
+        await expectLater(() => rs, throwsA(isA<PgException>()));
+      });
+    });
   });
 }
 

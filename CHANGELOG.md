@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add `ConnectionSettings.pipelineDepth`. Above 1, statements started without awaiting the previous one, for example through `Future.wait`, are sent before the first is answered, saving a round trip each.
+
 ## 3.7.1
 
 - Fix a leaked socket when the server accepts TLS but never completes the handshake: the TLS upgrade now runs over a `RawSocket` that the driver closes at the `connectTimeout` deadline.

@@ -283,6 +283,62 @@ void main() {
       }
     });
 
+    test('runTx sees the transaction a BEGIN before it opens', () async {
+      final begin = conn.execute('BEGIN');
+
+      await expectLater(
+        conn.runTx((s) => s.execute('INSERT INTO t (id) VALUES (1)')),
+        throwsA(
+          isA<PgException>().having(
+            (e) => e.message,
+            'message',
+            contains('open or failed transaction'),
+          ),
+        ),
+      );
+
+      await begin;
+      expect(conn.transactionStatus, TransactionStatus.transaction);
+      await conn.execute('ROLLBACK');
+      expect(await conn.execute('SELECT id FROM t'), isEmpty);
+    });
+
+    test('runTx sees that a COMMIT before it ends a transaction', () async {
+      await conn.execute('BEGIN');
+      final commit = conn.execute('COMMIT');
+
+      expect(await conn.runTx((s) => s.execute('SELECT 1')), [
+        [1],
+      ]);
+
+      await commit;
+    });
+
+    test('a statement started while runTx waits for an earlier one stays '
+        'outside the transaction', () async {
+      final insert = await conn.prepare(r'INSERT INTO t (id) VALUES ($1)');
+      final rollback = Exception();
+      final earlier = conn.execute('SELECT pg_sleep(0.5)');
+      final transaction = conn.runTx<void>((_) async => throw rollback);
+      // Ignored until it is awaited below.
+      transaction.ignore();
+      // Long enough for runTx to reach its wait for the sleep.
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      final inserted = insert.run([1]);
+      final selected = conn.execute('SELECT 2');
+
+      await earlier;
+      await expectLater(transaction, throwsA(rollback));
+      await inserted;
+      expect(await selected, [
+        [2],
+      ]);
+      expect(await conn.execute('SELECT id FROM t'), [
+        [1],
+      ]);
+    });
+
     test('May intentionally rollback transaction', () async {
       final rollback = Exception();
 

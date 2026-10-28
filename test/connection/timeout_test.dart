@@ -220,6 +220,37 @@ void main() {
       ]);
     });
 
+    test('a statement that times out while an earlier cancel holds it back '
+        'does not take the connection down', () async {
+      // The first statement's cancel is still on its way when the second
+      // timeout passes. The exact moment varies, so a few are tried.
+      final watch = Stopwatch()..start();
+      for (var ms = 56; ms <= 60; ms++) {
+        final first = conn.execute(
+          'SELECT pg_sleep(0.052)',
+          timeout: Duration(milliseconds: 50),
+        );
+        // Never sent, or sent and cancelled, but not left running.
+        final second = expectLater(
+          conn.execute(
+            'SELECT pg_sleep(3)',
+            timeout: Duration(milliseconds: ms),
+          ),
+          throwsA(isA<PgException>()),
+        );
+        // Cancelled or finished, depending on when the cancel lands.
+        await first.then((_) {}, onError: (_) {});
+
+        await second;
+        expect(conn.isOpen, isTrue);
+      }
+      // Nor left to sleep on the server, where it would hold this one up.
+      expect(await conn.execute('SELECT 1'), [
+        [1],
+      ]);
+      expect(watch.elapsed, lessThan(Duration(seconds: 3)));
+    });
+
     test('Query that fails does not timeout', () async {
       final rs = await conn.execute('SELECT 1');
       Exception? caught;
