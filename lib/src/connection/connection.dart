@@ -538,17 +538,20 @@ class PgConnectionImplementation extends _PgSessionBase implements Connection {
   ) async {
     final connector = settings.connector;
     if (connector != null) {
+      final abandoned = Completer<void>();
       final socket = await timeoutReleasingLate(
         connector.connect(
           SocketConnectorContext(
             endpoint: endpoint,
             sslMode: settings.sslMode,
             timeout: settings.connectTimeout,
+            abandoned: abandoned.future,
           ),
         ),
         settings.connectTimeout,
         release: (socket) => socket.destroy(),
         message: 'Connection timed out',
+        onGiveUp: (_) => abandoned.complete(),
       );
       _configureTcp(socket, settings.keepAlive, skipUnix: true);
       return socket;
