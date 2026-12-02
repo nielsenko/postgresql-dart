@@ -373,6 +373,7 @@ class PgConnectionImplementation extends _PgSessionBase implements Connection {
     if (tlsConnector != null &&
         settings.sslMode != SslMode.disable &&
         !endpoint.isUnixSocket) {
+      final abandoned = Completer<void>();
       final socket = await timeoutReleasingLate(
         tlsConnector(
           TlsConnectorContext(
@@ -380,11 +381,13 @@ class PgConnectionImplementation extends _PgSessionBase implements Connection {
             port: endpoint.port,
             sslMode: settings.sslMode,
             timeout: settings.connectTimeout,
+            abandoned: abandoned.future,
           ),
         ),
         settings.connectTimeout,
         release: (socket) => socket.destroy(),
         message: 'TLS connection timed out',
+        onGiveUp: (_) => abandoned.complete(),
       );
       _configureTcp(socket, settings.keepAlive);
       return socket;

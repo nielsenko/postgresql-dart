@@ -233,10 +233,9 @@ void main() {
 
     test('a socket it returns after the timeout is destroyed.', () async {
       final server = await _FakeServer.bind();
-      final returnLate = Completer<void>();
       Future<Socket> lateConnector(TlsConnectorContext context) async {
         final socket = await Socket.connect(context.host, context.port);
-        await returnLate.future;
+        await context.abandoned;
         return socket;
       }
 
@@ -248,11 +247,38 @@ void main() {
         ),
         throwsA(isA<TimeoutException>()),
       );
-      returnLate.complete();
 
       final connection = await server.firstConnection;
       await connection.closed.timeout(Duration(seconds: 5));
       expect(connection.messages, isEmpty);
+    });
+
+    test('requestSsl stops, when the package gives up.', () async {
+      final server = await _FakeServer.bind();
+      final silent = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(silent.close);
+      silent.listen((peer) => addTearDown(peer.destroy));
+      const timeout = Duration(milliseconds: 100);
+      final stopped = Completer<(Object?, Duration)>();
+      Future<Socket> negotiating(TlsConnectorContext context) async {
+        final socket = await Socket.connect(silent.address, silent.port);
+        await context.abandoned;
+        final waiting = Stopwatch()..start();
+        final error = await context
+            .requestSsl(socket)
+            .then<Object?>((_) => null, onError: (Object e) => e);
+        stopped.complete((error, waiting.elapsed));
+        return socket;
+      }
+
+      await expectLater(
+        open(server, tlsConnector: negotiating, connectTimeout: timeout),
+        throwsA(isA<TimeoutException>()),
+      );
+
+      final (error, elapsed) = await stopped.future;
+      expect(error, isA<TimeoutException>());
+      expect(elapsed, lessThan(timeout));
     });
   });
 

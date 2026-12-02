@@ -55,35 +55,53 @@ final class TlsConnectorContext {
   final SslMode sslMode;
 
   /// The time the package waits for the socket.
-  ///
-  /// The package destroys a socket returned later.
   final Duration timeout;
+
+  /// A future that completes when the package gives up waiting for the
+  /// socket.
+  ///
+  /// The package destroys a socket returned after that. The connector
+  /// releases anything else it holds.
+  final Future<void> abandoned;
 
   TlsConnectorContext({
     required this.host,
     required this.port,
     required this.sslMode,
     required this.timeout,
+    required this.abandoned,
   });
 
   /// Sends an SSLRequest over [socket] and waits for the server to accept it.
   ///
   /// Throws the built-in TLS's [PgException] if the server refuses, and a
-  /// [TimeoutException] after [timeout]. Destroys [socket] on failure.
-  /// Afterwards only [SecureSocket.secure] can use [socket].
-  Future<void> requestSsl(Socket socket) => negotiateSsl(socket, timeout);
+  /// [TimeoutException] after [timeout] or when [abandoned] completes.
+  /// Destroys [socket] on failure. Afterwards only [SecureSocket.secure] can
+  /// use [socket].
+  Future<void> requestSsl(Socket socket) =>
+      negotiateSsl(socket, timeout, abandoned: abandoned);
 }
 
-/// Sends an SSLRequest over [socket] and waits up to [timeout] for the
-/// server to accept it.
+/// Sends an SSLRequest over [socket] and waits up to [timeout], or until
+/// [abandoned] completes, for the server to accept it.
 ///
 /// Returns the paused subscription that read the answer. Destroys [socket]
 /// on failure.
 Future<StreamSubscription<Uint8List>> negotiateSsl(
   Socket socket,
-  Duration timeout,
-) async {
+  Duration timeout, {
+  Future<void>? abandoned,
+}) async {
   final answer = Completer<int>();
+  unawaited(
+    abandoned?.then((_) {
+      if (!answer.isCompleted) {
+        answer.completeError(
+          TimeoutException('TLS connection timed out', timeout),
+        );
+      }
+    }),
+  );
   // ignore: cancel_subscriptions
   final subscription = socket.listen(
     (data) {
