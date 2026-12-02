@@ -288,6 +288,25 @@ void main() {
       expect(error, isA<TimeoutException>());
       expect(elapsed, lessThan(timeout));
     });
+
+    test('a socket whose address throws is destroyed.', () async {
+      final server = await _FakeServer.bind();
+
+      await expectLater(
+        open(
+          server,
+          connector: _Connector(
+            (context) async =>
+                _AddresslessSocket(await plainConnector.connect(context)),
+          ),
+        ),
+        throwsA(isA<StateError>()),
+      );
+
+      final connection = await server.firstConnection;
+      await connection.closed.timeout(Duration(seconds: 5));
+      expect(connection.messages, isEmpty);
+    });
   });
 
   withPostgresServer('connector over TLS', (server) {
@@ -557,4 +576,20 @@ class _FakeConnection {
   void _markClosed() {
     if (!_closed.isCompleted) _closed.complete();
   }
+}
+
+/// A socket whose `address` throws.
+class _AddresslessSocket extends StreamView<Uint8List> implements Socket {
+  _AddresslessSocket(this._socket) : super(_socket);
+
+  final Socket _socket;
+
+  @override
+  InternetAddress get address => throw StateError('No address');
+
+  @override
+  void destroy() => _socket.destroy();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
