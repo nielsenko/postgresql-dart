@@ -159,7 +159,7 @@ class ResolvedConnectionSettings extends ResolvedSessionSettings
         encoding == other.encoding &&
         sslMode == other.sslMode &&
         securityContext == other.securityContext &&
-        tlsConnector == other.tlsConnector &&
+        (sslMode == SslMode.disable || tlsConnector == other.tlsConnector) &&
         transformer == other.transformer &&
         replicationMode == other.replicationMode &&
         typeRegistry == other.typeRegistry &&

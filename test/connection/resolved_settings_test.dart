@@ -54,17 +54,20 @@ void main() {
       expect(a.isMatchingConnection(b), isTrue);
     });
 
-    test('connections with different tlsConnector do not match.', () {
-      final typeRegistry = TypeRegistry();
-      ResolvedConnectionSettings resolve(TlsConnector connector) =>
-          ResolvedConnectionSettings(
-            ConnectionSettings(
-              tlsConnector: connector,
-              typeRegistry: typeRegistry,
-            ),
-            null,
-          );
+    final typeRegistry = TypeRegistry();
+    ResolvedConnectionSettings resolve(
+      TlsConnector connector, {
+      SslMode? sslMode,
+    }) => ResolvedConnectionSettings(
+      ConnectionSettings(
+        sslMode: sslMode,
+        tlsConnector: connector,
+        typeRegistry: typeRegistry,
+      ),
+      null,
+    );
 
+    test('connections with different tlsConnector do not match.', () {
       expect(
         resolve(
           _unusedConnector,
@@ -75,6 +78,18 @@ void main() {
         resolve(
           _unusedConnector,
         ).isMatchingConnection(resolve(_unusedConnector)),
+        isTrue,
+      );
+    });
+
+    test('tlsConnector does not matter with SslMode.disable.', () {
+      expect(
+        resolve(
+          _unusedConnector,
+          sslMode: SslMode.disable,
+        ).isMatchingConnection(
+          resolve(_otherUnusedConnector, sslMode: SslMode.disable),
+        ),
         isTrue,
       );
     });
