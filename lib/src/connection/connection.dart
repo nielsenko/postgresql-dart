@@ -389,7 +389,7 @@ class PgConnectionImplementation extends _PgSessionBase implements Connection {
         message: 'TLS connection timed out',
         onGiveUp: (_) => abandoned.complete(),
       );
-      _configureTcp(socket, settings.keepAlive);
+      _configureTcp(socket, settings.keepAlive, skipUnix: true);
       return socket;
     }
 
@@ -430,11 +430,20 @@ class PgConnectionImplementation extends _PgSessionBase implements Connection {
   }
 
   /// Disables Nagle's algorithm on [socket] and applies [keepAlive].
-  static void _configureTcp(Socket socket, KeepAliveSettings keepAlive) {
+  ///
+  /// With [skipUnix], does neither if [socket] turns out to be a Unix socket.
+  static void _configureTcp(
+    Socket socket,
+    KeepAliveSettings keepAlive, {
+    bool skipUnix = false,
+  }) {
     try {
+      if (skipUnix && socket.address.type == InternetAddressType.unix) {
+        return;
+      }
       socket.setOption(SocketOption.tcpNoDelay, true);
     } on UnsupportedError {
-      // Some socket implementations do not support this option.
+      // Some socket implementations do not support these.
     } catch (_) {
       // No channel owns the socket yet if configuring it fails.
       socket.destroy();

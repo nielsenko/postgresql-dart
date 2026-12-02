@@ -40,9 +40,9 @@ typedef TlsConnector = Future<Socket> Function(TlsConnectorContext context);
 ///
 /// - It sends a clear text password only over a [SecureSocket], which a
 ///   native TLS socket can implement.
-/// - It sets TCP_NODELAY and [ConnectionSettings.keepAlive] on the socket. A
-///   socket without them can throw an [UnsupportedError] from `setOption` and
-///   `setRawOption`.
+/// - It sets TCP_NODELAY and [ConnectionSettings.keepAlive] on a TCP socket.
+///   A socket without them can throw an [UnsupportedError] from `address`,
+///   `setOption` and `setRawOption`.
 /// - The connector's errors reach the caller unchanged. The built-in TLS
 ///   throws a [BadCertificateException] for a rejected certificate.
 ///

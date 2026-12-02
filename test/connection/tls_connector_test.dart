@@ -182,6 +182,25 @@ void main() {
       expect(read(RawSocketOption.levelTcp, options.idle), 61);
     }, skip: KeepAliveOptions.current == null ? 'unsupported platform' : false);
 
+    test('may return a Unix socket.', () async {
+      final directory = await Directory.systemTemp.createTemp('pg-tls-');
+      addTearDown(() => directory.delete(recursive: true));
+      final address = InternetAddress(
+        '${directory.path}/socket',
+        type: InternetAddressType.unix,
+      );
+      final unixServer = await _FakeServer.bind(address: address);
+      final tcpServer = await _FakeServer.bind();
+
+      final connection = await open(
+        tcpServer,
+        tlsConnector: (_) => Socket.connect(address, 0),
+      );
+      addTearDown(connection.close);
+
+      expect(unixServer.connections.single.messages, ['startup']);
+    }, skip: Platform.isWindows ? 'Unix sockets' : false);
+
     test('a clear text password needs a SecureSocket.', () async {
       final server = await _FakeServer.bind(
         startupReply: _cleartextPasswordRequest,
@@ -279,6 +298,23 @@ void main() {
       final (error, elapsed) = await stopped.future;
       expect(error, isA<TimeoutException>());
       expect(elapsed, lessThan(timeout));
+    });
+
+    test('a socket whose address throws is destroyed.', () async {
+      final server = await _FakeServer.bind();
+
+      await expectLater(
+        open(
+          server,
+          tlsConnector: (context) async =>
+              _AddresslessSocket(await connector(context)),
+        ),
+        throwsA(isA<StateError>()),
+      );
+
+      final connection = await server.firstConnection;
+      await connection.closed.timeout(Duration(seconds: 5));
+      expect(connection.messages, isEmpty);
     });
   });
 
@@ -495,4 +531,20 @@ class _FakeConnection {
   void _markClosed() {
     if (!_closed.isCompleted) _closed.complete();
   }
+}
+
+/// A socket whose `address` throws.
+class _AddresslessSocket extends StreamView<Uint8List> implements Socket {
+  _AddresslessSocket(this._socket) : super(_socket);
+
+  final Socket _socket;
+
+  @override
+  InternetAddress get address => throw StateError('No address');
+
+  @override
+  void destroy() => _socket.destroy();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
